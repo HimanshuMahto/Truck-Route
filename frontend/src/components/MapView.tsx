@@ -165,6 +165,7 @@ export default function MapView({ plan, selectedId, onSelect, hour, showHeat }: 
         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
         maxZoom={19}
         className="basemap"
+        referrerPolicy="strict-origin-when-cross-origin"
       />
       <Pane name="heat" style={{ zIndex: 350 }} />
       <FitBounds plan={plan} />
