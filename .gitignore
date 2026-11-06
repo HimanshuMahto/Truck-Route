@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+*.sqlite3
+
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+.env
+.env.*
+!.env.example
+.DS_Store
