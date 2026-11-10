@@ -3,3 +3,6 @@
 **/__pycache__
 frontend/dist
 .git
+**/.env
+**/.env.*
+**/db.sqlite3

@@ -1,10 +1,19 @@
-import type { Place, PlanRequest, PlanResponse } from "./types";
+import type { Place, PlanRequest, PlanResponse, SavedTrip } from "./types";
 
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, "") ?? "";
 
+export class ApiError extends Error {
+  constructor(message: string, public status: number, public retryable: boolean) {
+    super(message);
+  }
+}
+
 async function parse<T>(resp: Response): Promise<T> {
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error((data as { error?: string }).error ?? `Request failed (${resp.status})`);
+  if (!resp.ok) {
+    const body = data as { error?: string; retryable?: boolean };
+    throw new ApiError(body.error ?? `Request failed (${resp.status})`, resp.status, body.retryable ?? resp.status >= 500);
+  }
   return data as T;
 }
 
@@ -21,4 +30,19 @@ export async function planTrip(req: PlanRequest, signal?: AbortSignal): Promise<
     signal,
   });
   return parse<PlanResponse>(resp);
+}
+
+export async function fetchBriefing(tripId: string, signal?: AbortSignal): Promise<string> {
+  const resp = await fetch(`${BASE}/api/trips/${tripId}/briefing`, { method: "POST", signal });
+  return (await parse<{ briefing: string }>(resp)).briefing;
+}
+
+export async function saveTrip(tripId: string): Promise<void> {
+  const resp = await fetch(`${BASE}/api/trips/${tripId}/save`, { method: "POST" });
+  await parse<{ trip_id: string }>(resp);
+}
+
+export async function getTrip(tripId: string, signal?: AbortSignal): Promise<SavedTrip> {
+  const resp = await fetch(`${BASE}/api/trips/${tripId}`, { signal });
+  return parse<SavedTrip>(resp);
 }

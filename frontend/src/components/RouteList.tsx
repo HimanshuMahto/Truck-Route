@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { fmtDuration, fmtMiles, fmtTime } from "../format";
 import { LEVELS, riskSummary } from "../risk";
 import type { PlanResponse, RouteResult } from "../types";
@@ -84,14 +85,15 @@ function RouteRow({ route, recommended, selected, onSelect }: {
   );
 }
 
-export default function RouteList({ plan, selectedId, onSelect }: {
-  plan: PlanResponse; selectedId: number | null; onSelect: (id: number) => void;
+export default function RouteList({ plan, selectedId, onSelect, afterSign }: {
+  plan: PlanResponse; selectedId: number | null; onSelect: (id: number) => void; afterSign?: ReactNode;
 }) {
   const ranked = [...plan.routes].sort((a, b) => a.rank - b.rank);
   const best = plan.routes.find((r) => r.id === plan.recommended_id)!;
   return (
     <>
       <GuideSign plan={plan} route={best} />
+      {afterSign}
       <section>
         <h3 className="section-title">All routes, best first</h3>
         {plan.routes.length < 3 && <p className="note">Only {plan.routes.length} distinct route(s) exist for this trip.</p>}

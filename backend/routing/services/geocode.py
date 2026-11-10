@@ -45,3 +45,28 @@ def search(query: str, limit: int = 6) -> list[dict]:
         results.append({"label": _label(f.get("properties", {})), "lat": lat, "lon": lon})
     cache.set(key, results, 24 * 3600)
     return results
+
+
+def reverse(lat: float, lon: float) -> str | None:
+    key = f"rev:{lat:.2f}:{lon:.2f}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached or None
+    try:
+        resp = requests.get(
+            settings.PHOTON_REVERSE_URL,
+            params={"lat": lat, "lon": lon, "lang": "en"},
+            timeout=5,
+            headers={"User-Agent": settings.HTTP_USER_AGENT},
+        )
+        resp.raise_for_status()
+        features = resp.json().get("features", [])
+    except (requests.RequestException, ValueError):
+        return None
+    name = ""
+    if features:
+        props = features[0].get("properties", {})
+        place = props.get("city") or props.get("town") or props.get("village") or props.get("county") or props.get("name")
+        name = ", ".join(p for p in (place, props.get("state")) if p)
+    cache.set(key, name, 7 * 24 * 3600)
+    return name or None

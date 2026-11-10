@@ -1,11 +1,19 @@
 import json
 import logging
+import random
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from django.conf import settings
+from django.core.cache import cache
+from django.db import DatabaseError
 from django.http import HttpRequest, JsonResponse
+from django.utils import timezone as dj_timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from .models import Trip
+from .services import briefing as briefing_service
 from .services import geocode as geocode_service
 from .services.osrm import RoutingError
 from .services.planner import ALLOWED_INTERVALS, plan_trip
@@ -16,6 +24,8 @@ log = logging.getLogger(__name__)
 MAX_LOAD_LB = 200_000
 FORECAST_HORIZON = timedelta(days=13)
 MAX_PAST = timedelta(hours=24)
+MAX_LABEL = 200
+TRIPS_UNAVAILABLE = "Saved trips are unavailable right now"
 
 
 class ValidationError(Exception):
@@ -81,7 +91,59 @@ def parse_plan_request(body: dict) -> dict:
     if interval not in ALLOWED_INTERVALS:
         raise ValidationError(f"interval_mi must be one of {ALLOWED_INTERVALS}")
 
-    return {"origin": origin, "destination": destination, "departure": departure, "load_lb": load_lb, "interval_mi": interval}
+    tz_name = str(body.get("timezone") or "UTC")
+    try:
+        tz = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValidationError("timezone must be an IANA time zone such as America/Denver")
+
+    return {
+        "origin": origin,
+        "destination": destination,
+        "departure": departure,
+        "load_lb": load_lb,
+        "interval_mi": interval,
+        "tz": tz,
+        "labels": (_label(body.get("origin"), "Origin"), _label(body.get("destination"), "Destination")),
+    }
+
+
+def _label(value, default: str) -> str:
+    label = value.get("label") if isinstance(value, dict) else None
+    return str(label)[:MAX_LABEL] if label else default
+
+
+def _client_ip(request: HttpRequest) -> str:
+    forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+    return forwarded.split(",")[0].strip() if forwarded else request.META.get("REMOTE_ADDR", "")
+
+
+def _cleanup_unsaved() -> None:
+    if random.random() < 0.1:
+        cutoff = dj_timezone.now() - timedelta(hours=settings.UNSAVED_TRIP_TTL_HOURS)
+        Trip.objects.filter(saved=False, created_at__lt=cutoff).delete()
+
+
+def _store_trip(body: dict, args: dict, result: dict, facts: dict) -> str | None:
+    request_data = {
+        "origin": body["origin"],
+        "destination": body["destination"],
+        "departure": args["departure"].isoformat(),
+        "load_lb": args["load_lb"],
+        "interval_mi": args["interval_mi"],
+        "timezone": str(args["tz"]),
+    }
+    try:
+        trip = Trip.objects.create(request=request_data, result=result, facts=facts)
+        _cleanup_unsaved()
+    except DatabaseError:
+        log.exception("could not store trip")
+        return None
+    return trip.slug
+
+
+def _get_trip(slug: str) -> Trip | None:
+    return Trip.objects.filter(slug=slug).first()
 
 
 @csrf_exempt
@@ -105,6 +167,81 @@ def plan(request: HttpRequest) -> JsonResponse:
         log.exception("plan failed")
         return _error("Unexpected server error", 500)
 
+    facts = result.pop("facts")
     result["origin"] = body["origin"]
     result["destination"] = body["destination"]
+    result["trip_id"] = _store_trip(body, args, result, facts)
+    result["briefing_enabled"] = briefing_service.enabled() and result["trip_id"] is not None
     return JsonResponse(result)
+
+
+@csrf_exempt
+@require_POST
+def trip_briefing(request: HttpRequest, slug: str) -> JsonResponse:
+    try:
+        trip = _get_trip(slug)
+    except DatabaseError:
+        return _error(TRIPS_UNAVAILABLE, 503)
+    if trip is None:
+        return _error("Trip not found", 404)
+    if trip.briefing:
+        return JsonResponse({"briefing": trip.briefing, "model": trip.briefing_model})
+    if not briefing_service.enabled():
+        return JsonResponse({"error": "AI briefings are not set up on this server", "retryable": False}, status=503)
+
+    rate_key = f"brief-rate:{_client_ip(request)}"
+    cache.add(rate_key, 0, 3600)
+    if cache.incr(rate_key) > settings.BRIEFINGS_PER_IP_PER_HOUR:
+        return JsonResponse({"error": "Too many briefings requested. Try again later.", "retryable": False}, status=429)
+
+    try:
+        text, model = briefing_service.generate(trip.facts)
+    except briefing_service.BriefingNotConfigured as exc:
+        return JsonResponse({"error": str(exc), "retryable": False}, status=503)
+    except briefing_service.BriefingUnavailable as exc:
+        return JsonResponse({"error": str(exc), "retryable": True}, status=503)
+
+    try:
+        Trip.objects.filter(pk=trip.pk).update(briefing=text, briefing_model=model)
+    except DatabaseError:
+        log.exception("could not store briefing")
+    return JsonResponse({"briefing": text, "model": model})
+
+
+@csrf_exempt
+@require_POST
+def trip_save(request: HttpRequest, slug: str) -> JsonResponse:
+    try:
+        trip = _get_trip(slug)
+        if trip is None:
+            return _error("Trip not found", 404)
+        if not trip.saved:
+            trip.saved = True
+            trip.saved_at = dj_timezone.now()
+            trip.save(update_fields=["saved", "saved_at"])
+    except DatabaseError:
+        return _error(TRIPS_UNAVAILABLE, 503)
+    return JsonResponse({"trip_id": trip.slug, "saved_at": trip.saved_at.isoformat()})
+
+
+@require_GET
+def trip_detail(request: HttpRequest, slug: str) -> JsonResponse:
+    try:
+        trip = Trip.objects.filter(slug=slug, saved=True).first()
+    except DatabaseError:
+        return _error(TRIPS_UNAVAILABLE, 503)
+    if trip is None:
+        return _error("This saved trip doesn't exist or was never saved", 404)
+    result = dict(trip.result)
+    result["trip_id"] = trip.slug
+    result["briefing_enabled"] = briefing_service.enabled()
+    return JsonResponse(
+        {
+            "trip_id": trip.slug,
+            "created_at": trip.created_at.isoformat(),
+            "saved_at": trip.saved_at.isoformat() if trip.saved_at else None,
+            "request": trip.request,
+            "result": result,
+            "briefing": trip.briefing or None,
+        }
+    )

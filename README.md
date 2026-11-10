@@ -2,7 +2,7 @@
 
 A React + Django web app that helps a truck driver choose the safest route based on **weather, load weight and travel time**.
 
-- **Live app:** _add hosted URL here_
+- **Live app:** https://spotter-assessment-3emy.onrender.com
 - **Walkthrough (Loom):** _add link here_
 
 The driver enters an origin, destination, departure time and load weight. The app:
@@ -14,7 +14,13 @@ The driver enters an origin, destination, departure time and load weight. The ap
 5. Shows all routes, checkpoints, risk levels, ETAs and route summaries on a **map**.
 6. Shows a **weather-risk heatmap** along the trip corridor with a **0–48 hour forecast slider**.
 
-All third-party services are free and need no API keys.
+On top of the brief, it also:
+
+7. Finds the **safest time to leave** in the next 24 hours ("When to leave").
+8. Writes a short **AI trip briefing** with Gemini that explains the results in plain English. The risk rules stay in charge; the AI only explains them.
+9. Lets you **save a trip and share it** as a link.
+
+The core app needs no API keys. The briefing needs a Gemini key, and saved trips use a Postgres database (Supabase). Without them, the rest of the app still works.
 
 | Purpose   | Service | Notes |
 |-----------|---------|-------|
@@ -22,6 +28,8 @@ All third-party services are free and need no API keys.
 | Weather   | [Open-Meteo](https://open-meteo.com/) forecast API | hourly wind, rain, showers, snowfall |
 | Geocoding | [Photon](https://photon.komoot.io/) (OpenStreetMap) | search-as-you-type |
 | Map tiles | OpenStreetMap | via Leaflet |
+| Trip briefings | [Gemini](https://ai.google.dev/) via Google AI Studio | optional, `GEMINI_API_KEY` |
+| Saved trips | Postgres on [Supabase](https://supabase.com/) | optional, `DATABASE_URL`; falls back to a local SQLite file |
 
 ---
 
@@ -29,11 +37,20 @@ All third-party services are free and need no API keys.
 
 Requirements: Python 3.11+ and Node 18+.
 
+Settings are read from `backend/.env` (git-ignored). Copy the keys you need from `.env.example`:
+
+| Setting | Needed for | Where to get it |
+|---|---|---|
+| `GEMINI_API_KEY` | Trip briefings | Google AI Studio, API Keys |
+| `GEMINI_MODEL` | Trip briefings | A model name from AI Studio, for example `gemini-3.5-flash` |
+| `DATABASE_URL` | Saved trips | Supabase, Connect, **Session pooler** string (the direct connection is IPv6-only) |
+
 ```bash
 # Backend (http://127.0.0.1:8000)
 cd backend
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+python manage.py migrate
 python manage.py runserver
 
 # Frontend (http://localhost:5173, proxies /api to the backend)
@@ -45,7 +62,7 @@ npm run dev
 Tests:
 
 ```bash
-cd backend && python manage.py test      # risk rules, ranking, ETAs, geometry, API (external calls mocked)
+cd backend && python manage.py test      # 57 tests: risk rules, ranking, ETAs, departure scan, briefing, saved trips (all external calls mocked)
 cd frontend && npm run typecheck
 ```
 
@@ -56,6 +73,8 @@ The `Dockerfile` builds the React app and serves it from Django via WhiteNoise, 
 - **Render:** New → Blueprint → select this repo (`render.yaml` is included), or
 - **Any Docker host:** `docker build -t truck-routing . && docker run -p 8000:8000 -e DJANGO_SECRET_KEY=... -e DJANGO_ALLOWED_HOSTS=your.host truck-routing`
 
+The container runs `python manage.py migrate` before starting, so the database table is created on the first deploy. On Render, add `GEMINI_API_KEY`, `GEMINI_MODEL` and `DATABASE_URL` under Environment.
+
 See `.env.example` for all settings.
 
 ---
@@ -64,14 +83,20 @@ See `.env.example` for all settings.
 
 ```
 React (Vite, TypeScript, react-leaflet)
-   │  POST /api/plan {origin, destination, departure, load_lb, interval_mi}
+   │  POST /api/plan {origin, destination, departure, load_lb, interval_mi, timezone}
+   │  POST /api/trips/<id>/briefing   POST /api/trips/<id>/save   GET /api/trips/<id>
    ▼
-Django  routing/views.py           validation, error mapping
+Django  routing/views.py           validation, error mapping, trip storage
+        routing/models.py          Trip (inputs, result, briefing facts, briefing, saved flag)
         services/osrm.py           3 route options + truck travel times
-        services/planner.py        checkpoints, ETAs, scoring, recommendation
+        services/planner.py        checkpoints, ETAs, scoring, recommendation, departure scan
         services/risk.py           risk & load rules (pure functions)
         services/heatmap.py        corridor grid x 49 hourly frames
         services/weather.py        Open-Meteo client (batched, cached, rate-limited)
+        services/briefing.py       Gemini briefing from stored facts
+   │
+   ├── Postgres (Supabase)        saved trips
+   └── Gemini                     briefing text
 ```
 
 ### 1. Routes
@@ -158,6 +183,38 @@ How it's built:
 - The backend lays a regular grid over the routes' bounding box and keeps only cells within **40 miles of any route** (the corridor), up to ~400 cells. It fetches 49 hourly frames (+0…+48) and classifies each cell with the same risk and load rules as the checkpoints.
 - The browser receives all 49 frames at once, so **scrubbing makes no network requests**. A custom Leaflet canvas layer ([`frontend/src/heatLayer.ts`](frontend/src/heatLayer.ts)) redraws a frame in a few milliseconds. It projects each cell through the map's Mercator projection, smooths with bilinear upsampling, and adds a light blur.
 
+### 7. When to leave
+The "When to leave" strip shows one block per departure hour for the next 24 hours, coloured by the worst weather on the best route if you left at that hour.
+
+- Routes don't depend on departure time (OSRM has no traffic), so they are fetched once.
+- Each checkpoint's forecast is fetched once for a longer window: the trip length plus 24 hours.
+- The same risk rules and ranking then run for each of the 25 departure hours in memory. There are no extra API calls.
+
+The **safest window** is the first run of consecutive hours that match the best hour on No Travel, Severe and High miles, with average risk within 0.1 of it. A green bar above the strip marks it, and a sentence above says when it is. Click any block to re-plan with that departure.
+
+### 8. AI trip briefing (Gemini)
+After the routes appear, the browser asks for a briefing. It arrives a few seconds later; on the free tier this can take up to about half a minute.
+
+**The AI explains; it never decides.** The risk levels, the recommendation and the safest window all come from the rules above. Gemini only turns them into a few plain sentences.
+
+How that is enforced:
+- When a trip is planned, the server stores a compact set of **facts**: routes, risky stretches with times and causes, comparisons and departure options. Times are in the driver's time zone.
+- The briefing request sends only the trip's ID. The server builds the prompt from its own stored facts, so nobody can use the endpoint to send their own text to Gemini.
+- Risky stretches are given nearby place names (Photon reverse geocoding) so the briefing can say roughly where.
+- The instructions tell Gemini to use only the given facts, never re-rank or question the results, and write 3 to 5 plain sentences.
+- Each briefing is generated once and stored with the trip.
+
+Failure handling:
+- A 503 ("high demand") or 429 from Gemini is retried once. If it still fails, the UI shows "unavailable right now" with a Try again link. The rest of the app is unaffected.
+- Briefings are limited to 30 per IP address per hour (`BRIEFINGS_PER_IP_PER_HOUR`).
+- With no `GEMINI_API_KEY`, the briefing section is hidden.
+
+### 9. Saved trips and share links
+- Every plan is stored with a random 10-character ID. **Save and copy link** marks it as saved and copies `…/trip/<id>`.
+- Opening a link shows the plan, map and briefing **as they were when saved**, with a note of the forecast time. **Re-check with the latest forecast** plans the same trip again with fresh weather. If the saved departure has passed, it uses the next hour.
+- There are no accounts: anyone with the link can view the trip. Unsaved plans are deleted after 24 hours (`UNSAVED_TRIP_TTL_HOURS`); saved trips are kept.
+- If the database is unreachable, planning still works. Only saving and briefings are switched off.
+
 ### Performance notes
 - Open-Meteo calls are batched (100 locations per request), limited to 2 concurrent requests with retry/backoff (the API rejects bursts), and cached for 15 minutes.
 - Checkpoint weather and the heatmap are fetched in parallel. A typical plan takes ~5 s end to end.
@@ -175,6 +232,8 @@ How it's built:
 - **Departure** must be within 24 hours in the past and 13 days ahead, which is the forecast range.
 - No hours-of-service or rest stops are modelled. ETAs assume continuous driving.
 - **Heatmap window:** a fixed 48 hours from the departure hour, independent of trip length (see section 6).
+- **When to leave:** the same three routes are compared at every departure hour, because routing doesn't account for traffic.
+- **Briefings** may vary in wording between runs, but they only restate the stored facts.
 
 ## Project structure
 
@@ -182,16 +241,19 @@ How it's built:
 backend/
   config/                Django settings & URLs
   routing/
-    views.py             /api/health, /api/geocode, /api/plan
-    services/            osrm, weather, geocode, risk, planner, heatmap, geo
-    tests/               risk rules, planner/ranking, API tests
+    views.py             /api/health, /api/geocode, /api/plan, /api/trips/...
+    models.py            Trip
+    migrations/          database schema
+    services/            osrm, weather, geocode, risk, planner, heatmap, geo, briefing
+    tests/               risk rules, planner/ranking, departure scan, briefing, API and saved-trip tests
 frontend/
   src/
     App.tsx              state & layout
     heatLayer.ts         canvas heatmap layer
     risk.ts              risk colours and summaries
-    components/          TripForm, PlaceInput, RouteList (sign + route rows), CheckpointTable,
-                         MapView, ForecastControls (timeline), Shield
+    components/          TripForm, PlaceInput, RouteList (sign + route rows), BriefingPanel,
+                         DepartureStrip, SharePanel, CheckpointTable, MapView,
+                         ForecastControls (timeline), Shield
 Dockerfile, render.yaml  single-container deploy
 ```
 
@@ -205,7 +267,8 @@ Dockerfile, render.yaml  single-container deploy
   "destination": { "label": "Salt Lake City, UT", "lat": 40.7608, "lon": -111.891 },
   "departure": "2026-11-07T14:00:00Z",
   "load_lb": 42000,
-  "interval_mi": 25
+  "interval_mi": 25,
+  "timezone": "America/Denver"
 }
 ```
 
@@ -214,6 +277,16 @@ The response contains:
 - `recommended_id`
 - `recommendation`: one sentence
 - `comparisons[]`: one entry per other route, `{ route, reason, best, other }`, for example `{ "route": "B", "reason": "shorter travel time", "best": "12h 50m", "other": "13h 27m" }`
+- `departure_options`: `hours[25]` (one entry per departure hour, with the best route and its risk) and `best` (`{ start_h, end_h }`, the safest window)
 - `heatmap`: `grid`, `cells`, `hours[49]` and `levels[hour][cell]`
+- `trip_id`: the stored trip's ID (`null` if the database is unavailable) and `briefing_enabled`
 
-`GET /api/geocode?q=denver` returns place suggestions. `GET /api/health` is the health check.
+Other endpoints:
+
+| Endpoint | Does |
+|---|---|
+| `POST /api/trips/<id>/briefing` | Returns `{ briefing, model }`. Generates it on first call, then reuses it. Errors include `retryable`. |
+| `POST /api/trips/<id>/save` | Marks the trip as saved so its link works. |
+| `GET /api/trips/<id>` | Returns a saved trip: `request`, `result`, `briefing`, `created_at`, `saved_at`. 404 if it was never saved. |
+| `GET /api/geocode?q=denver` | Place suggestions. |
+| `GET /api/health` | Health check. |

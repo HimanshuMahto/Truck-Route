@@ -67,7 +67,39 @@ export interface PlanRequest {
   departure: string;
   load_lb: number;
   interval_mi: 10 | 25 | 50;
+  timezone: string;
 }
+
+export interface DepartureHour {
+  offset_h: number;
+  departure: string;
+  route_id: number;
+  route: string;
+  miles_by_level: Record<LevelLabel, number>;
+  avg_risk: number;
+  duration_s: number;
+  max_level: Level;
+}
+
+export interface DepartureOptions {
+  hours: DepartureHour[];
+  best: { start_h: number; end_h: number } | null;
+}
+
+export interface SavedTrip {
+  trip_id: string;
+  created_at: string;
+  saved_at: string | null;
+  request: PlanRequest;
+  result: PlanResponse;
+  briefing: string | null;
+}
+
+export type BriefingState =
+  | { status: "off" }
+  | { status: "loading" }
+  | { status: "ready"; text: string }
+  | { status: "error"; message: string; retryable: boolean };
 
 export interface Comparison {
   route: string;
@@ -82,8 +114,12 @@ export interface PlanResponse {
   comparisons: Comparison[];
   interval_mi: number;
   load_lb: number;
+  timezone: string;
   routes: RouteResult[];
+  departure_options: DepartureOptions;
   heatmap: Heatmap;
   origin: Place;
   destination: Place;
+  trip_id: string | null;
+  briefing_enabled: boolean;
 }

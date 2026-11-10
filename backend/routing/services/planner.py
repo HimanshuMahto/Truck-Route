@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone, tzinfo
 
 from . import osrm, weather
 from .geo import LatLon, cumulative, interpolate, lerp, point_at, simplify, slice_polyline
@@ -12,6 +12,8 @@ from .risk import Level, assess
 ALLOWED_INTERVALS = (10, 25, 50)
 ROUTE_NAMES = "ABC"
 MILES_ROUND = 1
+DEPARTURE_SCAN_HOURS = 24
+AVG_RISK_SLACK = 0.1
 
 
 @dataclass
@@ -129,33 +131,192 @@ def _segments(route: osrm.RawRoute, cps: list[Checkpoint], levels: list[Level]) 
     return out
 
 
-def plan_trip(origin: LatLon, destination: LatLon, departure: datetime, load_lb: float, interval_mi: int) -> dict:
+def _summarize(cps: list[Checkpoint], levels: list[Level], total_mi: float, duration_s: float) -> dict:
+    miles_by_level = {lvl.label: 0.0 for lvl in Level}
+    weighted = 0.0
+    for cp, lvl in zip(cps, levels):
+        miles_by_level[lvl.label] += cp.zone_miles
+        weighted += int(lvl) * cp.zone_miles
+    return {
+        "miles_by_level": {k: round(v, 1) for k, v in miles_by_level.items()},
+        "avg_risk": round(weighted / total_mi, 3) if total_mi else 0.0,
+        "duration_s": round(duration_s),
+        "max_level": int(max(levels)),
+    }
+
+
+def _levels_at(cps: list[Checkpoint], series: list[weather.HourlySeries], shift: timedelta, load_lb: float) -> list[Level]:
+    out = []
+    for cp, s in zip(cps, series):
+        wx = s.at(cp.eta + shift)
+        out.append(assess(wx["wind_mph"], wx["rain_in_hr"], wx["snow_in_hr"], load_lb).level)
+    return out
+
+
+def best_window(hours: list[dict]) -> dict | None:
+    if not hours:
+        return None
+
+    def key(h: dict) -> tuple:
+        m = h["miles_by_level"]
+        return (round(m["No Travel"], MILES_ROUND), round(m["Severe"], MILES_ROUND), round(m["High"], MILES_ROUND), h["avg_risk"])
+
+    best = min(key(h) for h in hours)
+    good = [key(h)[:3] == best[:3] and key(h)[3] <= best[3] + AVG_RISK_SLACK for h in hours]
+    start = good.index(True)
+    end = start
+    while end + 1 < len(hours) and good[end + 1]:
+        end += 1
+    return {"start_h": hours[start]["offset_h"], "end_h": hours[end]["offset_h"]}
+
+
+def scan_departures(
+    raw_routes: list[osrm.RawRoute],
+    all_cps: list[list[Checkpoint]],
+    route_series: list[list[weather.HourlySeries]],
+    departure: datetime,
+    load_lb: float,
+    hours: int = DEPARTURE_SCAN_HOURS,
+) -> dict:
+    options = []
+    for h in range(hours + 1):
+        shift = timedelta(hours=h)
+        candidates = []
+        for idx, (raw, cps, series) in enumerate(zip(raw_routes, all_cps, route_series)):
+            summary = _summarize(cps, _levels_at(cps, series, shift, load_lb), raw.distance_mi, raw.duration_s)
+            candidates.append({"route_id": idx, "route": ROUTE_NAMES[idx], **summary})
+        winner = min(candidates, key=rank_key)
+        options.append({"offset_h": h, "departure": (departure + shift).isoformat(), **winner})
+    return {"hours": options, "best": best_window(options)}
+
+
+def clock(dt: datetime, tz: tzinfo) -> str:
+    local = dt.astimezone(tz)
+    hour = local.hour % 12 or 12
+    return f"{local:%a} {hour}:{local:%M} {'AM' if local.hour < 12 else 'PM'}"
+
+
+def risky_stretches(cps: list[Checkpoint], assessed: list, tz: tzinfo, limit: int = 3) -> list[dict]:
+    runs: list[list[int]] = []
+    for i, a in enumerate(assessed):
+        if a.level >= Level.MODERATE:
+            if runs and runs[-1][-1] == i - 1:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+    stretches = []
+    for run in runs:
+        worst_i = max(run, key=lambda i: assessed[i].level)
+        mid = cps[run[len(run) // 2]]
+        stretches.append(
+            {
+                "level": assessed[worst_i].level.label,
+                "level_rank": int(assessed[worst_i].level),
+                "from_mile": round(cps[run[0]].zone_start),
+                "to_mile": round(cps[run[-1]].zone_end),
+                "between": f"{clock(cps[run[0]].eta, tz)} and {clock(cps[run[-1]].eta, tz)}",
+                "cause": "; ".join(assessed[worst_i].reasons),
+                "lat": round(mid.lat, 4),
+                "lon": round(mid.lon, 4),
+            }
+        )
+    stretches.sort(key=lambda s: (-s["level_rank"], -(s["to_mile"] - s["from_mile"])))
+    top = sorted(stretches[:limit], key=lambda s: s["from_mile"])
+    for s in top:
+        s.pop("level_rank")
+    return top
+
+
+def build_facts(
+    labels: tuple[str, str],
+    departure: datetime,
+    load_lb: float,
+    tz: tzinfo,
+    routes: list[dict],
+    route_stretches: list[list[dict]],
+    best: dict,
+    comparisons: list[dict],
+    departures: dict,
+) -> dict:
+    window = departures["best"]
+    by_hour = [
+        f"{clock(datetime.fromisoformat(h['departure']), tz)}: Route {h['route']}, worst {Level(h['max_level']).label}"
+        for h in departures["hours"]
+    ]
+    return {
+        "trip": {
+            "from": labels[0],
+            "to": labels[1],
+            "planned_departure": clock(departure, tz),
+            "load_lb": round(load_lb),
+            "times_are_in": str(tz),
+        },
+        "recommended_route": best["name"],
+        "why_recommended": [
+            f"Over Route {c['route']}: {c['reason']}" + (f" ({c['best']} vs {c['other']})" if c["best"] else "")
+            for c in comparisons
+        ],
+        "routes": [
+            {
+                "name": r["name"],
+                "drive_time": _fmt_duration(r["duration_s"]),
+                "distance_mi": round(r["distance_mi"]),
+                "arrives": clock(datetime.fromisoformat(r["arrival"]), tz),
+                "miles_by_risk": {k: v for k, v in r["miles_by_level"].items() if v >= 0.5},
+                "worst_risk": r["max_level_label"],
+                "risky_stretches": stretches,
+            }
+            for r, stretches in zip(routes, route_stretches)
+        ],
+        "departure_options": {
+            "safest_window": (
+                f"{clock(departure + timedelta(hours=window['start_h']), tz)} to "
+                f"{clock(departure + timedelta(hours=window['end_h']), tz)}"
+                if window
+                else None
+            ),
+            "planned_departure_is_in_safest_window": bool(window and window["start_h"] == 0),
+            "by_hour": by_hour,
+        },
+    }
+
+
+def plan_trip(
+    origin: LatLon,
+    destination: LatLon,
+    departure: datetime,
+    load_lb: float,
+    interval_mi: int,
+    tz: tzinfo = timezone.utc,
+    labels: tuple[str, str] = ("Origin", "Destination"),
+) -> dict:
     raw_routes = osrm.get_routes(origin, destination, want=3)
     all_cps = [build_checkpoints(r, departure, interval_mi) for r in raw_routes]
 
     flat = [cp for cps in all_cps for cp in cps]
-    last_eta = max(cp.eta for cp in flat)
+    window_end = max(cp.eta for cp in flat) + timedelta(hours=DEPARTURE_SCAN_HOURS)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        series_future = pool.submit(weather.fetch_hourly, [(cp.lat, cp.lon) for cp in flat], departure, last_eta)
+        series_future = pool.submit(weather.fetch_hourly, [(cp.lat, cp.lon) for cp in flat], departure, window_end)
         heat_future = pool.submit(build_heatmap, [r.coords for r in raw_routes], departure, load_lb)
         series = series_future.result()
         heatmap = heat_future.result()
 
-    routes: list[dict] = []
+    route_series: list[list[weather.HourlySeries]] = []
     k = 0
-    for idx, (raw, cps) in enumerate(zip(raw_routes, all_cps)):
+    for cps in all_cps:
+        route_series.append(series[k : k + len(cps)])
+        k += len(cps)
+
+    routes: list[dict] = []
+    route_stretches: list[list[dict]] = []
+    for idx, (raw, cps, rs) in enumerate(zip(raw_routes, all_cps, route_series)):
         checkpoints = []
-        levels: list[Level] = []
-        miles_by_level = {lvl.label: 0.0 for lvl in Level}
-        weighted = 0.0
-        for cp in cps:
-            wx = series[k].at(cp.eta)
-            k += 1
+        assessed = []
+        for cp, s in zip(cps, rs):
+            wx = s.at(cp.eta)
             a = assess(wx["wind_mph"], wx["rain_in_hr"], wx["snow_in_hr"], load_lb)
-            levels.append(a.level)
-            miles_by_level[a.level.label] += cp.zone_miles
-            weighted += int(a.level) * cp.zone_miles
+            assessed.append(a)
             checkpoints.append(
                 {
                     "mile": round(cp.mile, 1),
@@ -166,38 +327,45 @@ def plan_trip(origin: LatLon, destination: LatLon, departure: datetime, load_lb:
                     **a.to_dict(),
                 }
             )
-        total = raw.distance_mi
+        levels = [a.level for a in assessed]
+        summary = _summarize(cps, levels, raw.distance_mi, raw.duration_s)
         routes.append(
             {
                 "id": idx,
                 "name": ROUTE_NAMES[idx],
                 "source": raw.source,
-                "distance_mi": round(total, 1),
-                "duration_s": round(raw.duration_s),
+                "distance_mi": round(raw.distance_mi, 1),
+                "duration_s": summary["duration_s"],
                 "departure": departure.isoformat(),
                 "arrival": (departure + timedelta(seconds=raw.duration_s)).isoformat(),
-                "miles_by_level": {kk: round(v, 1) for kk, v in miles_by_level.items()},
-                "avg_risk": round(weighted / total, 3) if total else 0.0,
-                "max_level": int(max(levels)),
-                "max_level_label": max(levels).label,
-                "travelable": max(levels) < Level.NO_TRAVEL,
+                "miles_by_level": summary["miles_by_level"],
+                "avg_risk": summary["avg_risk"],
+                "max_level": summary["max_level"],
+                "max_level_label": Level(summary["max_level"]).label,
+                "travelable": summary["max_level"] < Level.NO_TRAVEL,
                 "checkpoints": checkpoints,
                 "segments": _segments(raw, cps, levels),
                 "path": [[round(a, 5), round(b, 5)] for a, b in simplify(raw.coords)],
             }
         )
+        route_stretches.append(risky_stretches(cps, assessed, tz))
 
     ranked = sorted(routes, key=rank_key)
     for rank, r in enumerate(ranked, start=1):
         r["rank"] = rank
     best = ranked[0]
+    comparisons = compare(best, ranked[1:])
+    departures = scan_departures(raw_routes, all_cps, route_series, departure, load_lb)
 
     return {
         "recommended_id": best["id"],
         "recommendation": explain(best, ranked[1:]),
-        "comparisons": compare(best, ranked[1:]),
+        "comparisons": comparisons,
         "interval_mi": interval_mi,
         "load_lb": load_lb,
+        "timezone": str(tz),
         "routes": routes,
+        "departure_options": departures,
         "heatmap": heatmap,
+        "facts": build_facts(labels, departure, load_lb, tz, routes, route_stretches, best, comparisons, departures),
     }

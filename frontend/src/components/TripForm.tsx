@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { nextHourLocal } from "../format";
+import { BROWSER_TZ, nextHourLocal, toLocalInput } from "../format";
 import type { Place, PlanRequest } from "../types";
 import PlaceInput from "./PlaceInput";
 
 interface Props {
   loading: boolean;
+  initial?: PlanRequest | null;
   onSubmit: (req: PlanRequest) => void;
 }
 
@@ -21,12 +22,12 @@ const EXAMPLES: { name: string; origin: Place; destination: Place }[] = [
   },
 ];
 
-export default function TripForm({ loading, onSubmit }: Props) {
-  const [origin, setOrigin] = useState<Place | null>(null);
-  const [destination, setDestination] = useState<Place | null>(null);
-  const [departure, setDeparture] = useState(nextHourLocal());
-  const [load, setLoad] = useState("35000");
-  const [intervalMi, setIntervalMi] = useState<10 | 25 | 50>(25);
+export default function TripForm({ loading, initial, onSubmit }: Props) {
+  const [origin, setOrigin] = useState<Place | null>(initial?.origin ?? null);
+  const [destination, setDestination] = useState<Place | null>(initial?.destination ?? null);
+  const [departure, setDeparture] = useState(initial ? toLocalInput(new Date(initial.departure)) : nextHourLocal());
+  const [load, setLoad] = useState(String(initial?.load_lb ?? 35000));
+  const [intervalMi, setIntervalMi] = useState<10 | 25 | 50>(initial?.interval_mi ?? 25);
 
   const loadNum = Number(load);
   const valid = origin && destination && departure && Number.isFinite(loadNum) && loadNum >= 0 && loadNum <= 200000;
@@ -43,6 +44,7 @@ export default function TripForm({ loading, onSubmit }: Props) {
           departure: new Date(departure).toISOString(),
           load_lb: loadNum,
           interval_mi: intervalMi,
+          timezone: BROWSER_TZ,
         });
       }}
     >
