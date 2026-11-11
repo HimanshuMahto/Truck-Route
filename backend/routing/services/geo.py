@@ -95,3 +95,12 @@ def resample(coords: list[LatLon], step_mi: float) -> list[LatLon]:
     if total - n * step_mi > 1e-6:
         pts.append(coords[-1])
     return pts
+
+
+def bearing(a: LatLon, b: LatLon) -> float:
+    lat1, lon1 = map(math.radians, a)
+    lat2, lon2 = map(math.radians, b)
+    dlon = lon2 - lon1
+    x = math.sin(dlon) * math.cos(lat2)
+    y = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(dlon)
+    return (math.degrees(math.atan2(x, y)) + 360) % 360

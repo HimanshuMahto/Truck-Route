@@ -41,7 +41,7 @@ def _corridor_cells(routes: list[list[LatLon]], bbox, step_lat: float):
     return ny, nx, step_lon, cells
 
 
-def build_heatmap(routes: list[list[LatLon]], departure: datetime, load_lb: float) -> dict:
+def build_heatmap(routes: list[list[LatLon]], departure: datetime, load_lb: float, extended: bool = False) -> dict:
     lats = [p[0] for r in routes for p in r]
     lons = [p[1] for r in routes for p in r]
     bbox = (min(lats) - PAD_DEG, min(lons) - PAD_DEG, max(lats) + PAD_DEG, max(lons) + PAD_DEG)
@@ -63,7 +63,8 @@ def build_heatmap(routes: list[list[LatLon]], departure: datetime, load_lb: floa
         row = []
         for s in series:
             i = min(h, len(s.wind_mph) - 1)
-            row.append(int(assess(s.wind_mph[i], s.rain_in[i], s.snow_in[i], load_lb).level))
+            conditions = s.conditions(i) if extended else None
+            row.append(int(assess(s.wind_mph[i], s.rain_in[i], s.snow_in[i], load_lb, conditions).level))
         levels.append(row)
 
     return {
@@ -71,4 +72,5 @@ def build_heatmap(routes: list[list[LatLon]], departure: datetime, load_lb: floa
         "cells": [[iy, ix] for iy, ix, _ in cells],
         "hours": hours,
         "levels": levels,
+        "includes": ["wind", "rain", "snow", "visibility", "ice"] if extended else ["wind", "rain", "snow"],
     }

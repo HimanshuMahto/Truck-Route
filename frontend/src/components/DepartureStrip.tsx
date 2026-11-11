@@ -29,7 +29,6 @@ export default function DepartureStrip({ options, disabled, onPick }: Props) {
   const last = hours.length - 1;
   return (
     <section className="when">
-      <h3 className="section-title">When to leave</h3>
       <p className="when-summary">{summary(options)}</p>
       <div className="when-strip" role="group" aria-label="Risk by departure time, next 24 hours">
         {best && (

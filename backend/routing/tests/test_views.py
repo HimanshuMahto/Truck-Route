@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
+from django.core.cache import cache
 from django.test import TestCase, override_settings
 
 from routing.models import Trip
@@ -145,6 +146,9 @@ class SavedTripTests(TestCase):
 
 
 class BriefingViewTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
     @override_settings(GEMINI_API_KEY="")
     def test_not_configured(self):
         trip = make_trip()
@@ -182,3 +186,149 @@ class BriefingViewTests(TestCase):
 
     def test_unknown_trip(self):
         self.assertEqual(self.client.post("/api/trips/nope/briefing").status_code, 404)
+
+
+SESSION = {"HTTP_X_SESSION_ID": "session-aaaa-1111"}
+OTHER_SESSION = {"HTTP_X_SESSION_ID": "session-bbbb-2222"}
+
+
+@override_settings(GEMINI_API_KEY="test-key")
+class ParseTripViewTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def post(self, body):
+        return self.client.post("/api/parse-trip", data=json.dumps(body), content_type="application/json")
+
+    @override_settings(GEMINI_API_KEY="")
+    def test_not_configured(self):
+        resp = self.post({"text": "Delhi to Patna"})
+        self.assertEqual(resp.status_code, 503)
+        self.assertFalse(resp.json()["retryable"])
+
+    def test_success(self):
+        with mock.patch("routing.services.trip_parser.parse", return_value={"understood": True}) as parse:
+            resp = self.post({"text": "Delhi to Patna", "timezone": "Asia/Kolkata"})
+        self.assertEqual(resp.json(), {"understood": True})
+        self.assertEqual(str(parse.call_args.args[1]), "Asia/Kolkata")
+
+    def test_conversation_is_passed_through(self):
+        messages = [{"role": "user", "text": "Delhi to Patna"}, {"role": "assistant", "text": "When?"}, {"role": "user", "text": "now"}]
+        with mock.patch("routing.services.trip_parser.parse", return_value={"status": "need_more"}) as parse:
+            resp = self.post({"messages": messages, "timezone": "Asia/Kolkata"})
+        self.assertEqual(resp.json(), {"status": "need_more"})
+        self.assertEqual(parse.call_args.args[0], messages)
+
+    def test_parse_error(self):
+        from routing.services import trip_parser
+
+        with mock.patch("routing.services.trip_parser.parse", side_effect=trip_parser.ParseError("Describe the trip")):
+            self.assertEqual(self.post({"text": ""}).status_code, 400)
+
+    def test_quota_exhausted_not_retryable(self):
+        from routing.services import gemini
+
+        with mock.patch("routing.services.trip_parser.parse", side_effect=gemini.GeminiQuotaExhausted("daily limit")):
+            resp = self.post({"text": "Delhi to Patna"})
+        self.assertEqual(resp.status_code, 503)
+        self.assertFalse(resp.json()["retryable"])
+
+
+@override_settings(GEMINI_API_KEY="test-key")
+class AskViewTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def ask(self, trip, message, headers=SESSION):
+        return self.client.post(f"/api/trips/{trip.slug}/ask", data=json.dumps({"message": message}), content_type="application/json", **headers)
+
+    def test_requires_session(self):
+        trip = make_trip(request={"timezone": "UTC"})
+        self.assertEqual(self.ask(trip, "hi", headers={}).status_code, 400)
+
+    def test_rejects_empty_message(self):
+        trip = make_trip(request={"timezone": "UTC"})
+        self.assertEqual(self.ask(trip, "  ").status_code, 400)
+
+    def test_stores_messages_per_session_and_passes_history(self):
+        from routing.services import assistant
+
+        trip = make_trip(request={"timezone": "UTC"})
+        replies = [assistant.Reply("First answer", [{"label": "Read the trip summary"}]), assistant.Reply("Second answer")]
+        with mock.patch.object(assistant, "answer", side_effect=replies) as answer:
+            first = self.ask(trip, "First question")
+            self.ask(trip, "Second question")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual([m["role"] for m in first.json()["messages"]], ["user", "assistant"])
+        self.assertEqual(first.json()["messages"][1]["tools"], [{"label": "Read the trip summary"}])
+        history = answer.call_args_list[1].args[1]
+        self.assertEqual([(t.role, t.text) for t in history], [("user", "First question"), ("assistant", "First answer")])
+        mine = self.client.get(f"/api/trips/{trip.slug}/messages", **SESSION).json()["messages"]
+        theirs = self.client.get(f"/api/trips/{trip.slug}/messages", **OTHER_SESSION).json()["messages"]
+        self.assertEqual(len(mine), 4)
+        self.assertEqual(theirs, [])
+
+    def test_conversation_continues_on_child_plan(self):
+        from routing.models import ChatMessage
+
+        parent = make_trip(request={"timezone": "UTC"})
+        child = make_trip(request={"timezone": "UTC"}, parent=parent)
+        ChatMessage.objects.create(trip=parent, session="session-aaaa-1111", role="user", text="Earlier")
+        messages = self.client.get(f"/api/trips/{child.slug}/messages", **SESSION).json()["messages"]
+        self.assertEqual([m["text"] for m in messages], ["Earlier"])
+        self.assertEqual(messages[0]["trip_id"], parent.slug)
+
+    def test_ai_failure_does_not_store_messages(self):
+        from routing.models import ChatMessage
+        from routing.services import assistant, gemini
+
+        trip = make_trip(request={"timezone": "UTC"})
+        with mock.patch.object(assistant, "answer", side_effect=gemini.GeminiUnavailable("busy")):
+            resp = self.ask(trip, "Hello")
+        self.assertEqual(resp.status_code, 503)
+        self.assertTrue(resp.json()["retryable"])
+        self.assertEqual(ChatMessage.objects.count(), 0)
+
+    @override_settings(QUESTIONS_PER_IP_PER_HOUR=1)
+    def test_rate_limited(self):
+        from routing.services import assistant
+
+        trip = make_trip(request={"timezone": "UTC"})
+        with mock.patch.object(assistant, "answer", return_value=assistant.Reply("ok")):
+            self.assertEqual(self.ask(trip, "one").status_code, 200)
+            self.assertEqual(self.ask(trip, "two").status_code, 429)
+
+
+@override_settings(GEMINI_API_KEY="")
+@mock.patch("routing.services.weather.fetch_hourly", side_effect=fake_weather)
+@mock.patch("routing.services.osrm.get_routes", side_effect=fake_routes)
+class ReplannerTests(TestCase):
+    def test_replan_creates_child_trip(self, *_):
+        from routing.views import _replanner
+
+        dep = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        request = {
+            "origin": {"lat": 40.0, "lon": -100.0, "label": "Start"},
+            "destination": {"lat": 40.0, "lon": -98.55, "label": "End"},
+            "departure": dep,
+            "load_lb": 35_000,
+            "interval_mi": 25,
+            "timezone": "UTC",
+        }
+        parent = make_trip(request=request)
+        slug, facts = _replanner(parent)({"load_lb": 20_000})
+        child = Trip.objects.get(slug=slug)
+        self.assertEqual(child.parent, parent)
+        self.assertEqual(child.request["load_lb"], 20_000)
+        self.assertNotIn("departure_options", facts)
+        self.assertIn("safest_departure_window", facts)
+        result = self.client.get(f"/api/trips/{slug}/result").json()
+        self.assertEqual(result["result"]["trip_id"], slug)
+
+    def test_replan_validation_error(self, *_):
+        from routing.services import assistant
+        from routing.views import _replanner
+
+        parent = make_trip(request={"origin": {"lat": 1, "lon": 1}, "destination": {"lat": 2, "lon": 2}, "departure": "2020-01-01T00:00:00+00:00", "load_lb": 1, "interval_mi": 25, "timezone": "UTC"})
+        with self.assertRaises(assistant.ToolError):
+            _replanner(parent)({"load_lb": 5})

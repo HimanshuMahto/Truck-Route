@@ -13,4 +13,5 @@ def spa_index(_request, **_kwargs):
 urlpatterns = [
     path("api/", include("routing.urls")),
     re_path(r"^trip/(?P<slug>[a-z0-9]+)/?$", spa_index),
+    re_path(r"^ai-stats/?$", spa_index),
 ]

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import math
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Callable
 
 import requests
 from django.conf import settings
@@ -74,9 +75,12 @@ def _to_raw(route: dict, source: str) -> RawRoute:
         seg_mi = [d / METERS_PER_MILE for d in dists]
         seg_s = list(durs)
 
+    return RawRoute(coords=coords, seg_miles=seg_mi, seg_seconds=cap_speed(seg_mi, seg_s), source=source)
+
+
+def cap_speed(seg_mi: list[float], seg_s: list[float]) -> list[float]:
     cap_mps = settings.TRUCK_MAX_SPEED_MPH * METERS_PER_MILE / 3600
-    seg_s = [max(s, (m * METERS_PER_MILE) / cap_mps) for m, s in zip(seg_mi, seg_s)]
-    return RawRoute(coords=coords, seg_miles=seg_mi, seg_seconds=seg_s, source=source)
+    return [max(s, (m * METERS_PER_MILE) / cap_mps) for m, s in zip(seg_mi, seg_s)]
 
 
 def _overlap(candidate: RawRoute, existing: RawRoute) -> float:
@@ -101,8 +105,18 @@ def _via_point(origin: LatLon, dest: LatLon, offset_frac: float) -> LatLon:
     return (mid_lat + ny * off, mid_lon + (nx * off) / kx)
 
 
-def get_routes(origin: LatLon, dest: LatLon, want: int = 3) -> list[RawRoute]:
-    routes = [_to_raw(r, "osrm") for r in _request([origin, dest], alternatives=want)][:want]
+Fetcher = Callable[[list[LatLon], int], list[RawRoute]]
+
+
+def with_detours(
+    fetch: Fetcher,
+    origin: LatLon,
+    dest: LatLon,
+    want: int,
+    detour_source: str,
+    skip: tuple[type[Exception], ...] = (RoutingError,),
+) -> list[RawRoute]:
+    routes = fetch([origin, dest], want)[:want]
     if not routes:
         raise RoutingError("No route found between these locations.")
     if len(routes) >= want:
@@ -112,10 +126,10 @@ def get_routes(origin: LatLon, dest: LatLon, want: int = 3) -> list[RawRoute]:
 
     def try_via(via: LatLon) -> RawRoute | None:
         try:
-            found = _request([origin, via, dest], alternatives=0)
-        except RoutingError:
+            found = fetch([origin, via, dest], 0)
+        except skip:
             return None
-        return _to_raw(found[0], "via-detour") if found else None
+        return replace(found[0], source=detour_source) if found else None
 
     with ThreadPoolExecutor(max_workers=len(vias)) as pool:
         candidates = [c for c in pool.map(try_via, vias) if c is not None]
@@ -130,3 +144,11 @@ def get_routes(origin: LatLon, dest: LatLon, want: int = 3) -> list[RawRoute]:
             continue
         routes.append(cand)
     return routes
+
+
+def route(points: list[LatLon], alternatives: int) -> list[RawRoute]:
+    return [_to_raw(r, "osrm") for r in _request(points, alternatives)]
+
+
+def get_routes(origin: LatLon, dest: LatLon, want: int = 3) -> list[RawRoute]:
+    return with_detours(route, origin, dest, want, "via-detour")
